@@ -1,4 +1,3 @@
-import asyncio
 import datetime
 import json
 import os
@@ -18,7 +17,6 @@ GUILD_ID = 1581108380741931079
 REPORT_CHANNEL_ID = 1581361555881332871
 
 INVOICE_AUTO_DELETE_SECONDS = 120  # 0 = disattivata
-INVOICE_EPHEMERAL = False          # True = anche la fattura è visibile solo a chi la crea
 DATA_FILE = "fatture_enveart.json"
 
 ROLE_COMMISSIONI = {
@@ -235,19 +233,18 @@ class FatturaModal(discord.ui.Modal):
             value=f"**${commission_amount:,.2f}**",
             inline=True,
         )
-        if INVOICE_AUTO_DELETE_SECONDS > 0 and not INVOICE_EPHEMERAL:
-            embed.set_footer(
-                text=f"Auto-eliminazione tra {INVOICE_AUTO_DELETE_SECONDS}s"
-            )
 
         delete_after: Optional[float] = (
             float(INVOICE_AUTO_DELETE_SECONDS)
-            if (INVOICE_AUTO_DELETE_SECONDS > 0 and not INVOICE_EPHEMERAL)
+            if INVOICE_AUTO_DELETE_SECONDS > 0
             else None
         )
+        if delete_after:
+            embed.set_footer(text=f"Eliminazione automatica tra {INVOICE_AUTO_DELETE_SECONDS}s")
+
         await interaction.response.send_message(
             embed=embed,
-            ephemeral=INVOICE_EPHEMERAL,
+            ephemeral=False,
             delete_after=delete_after,
         )
 
@@ -366,7 +363,7 @@ def build_weekly_report_embed(invoices: list) -> discord.Embed:
 
 @bot.tree.command(
     name="listino",
-    description="Apre il pannello listino dell'officina con calcolo quantità",
+    description="Pubblica il pannello listino fisso dell'officina",
 )
 async def listino(interaction: discord.Interaction):
     desc_listino = (
@@ -384,11 +381,11 @@ async def listino(interaction: discord.Interaction):
         description=desc_listino,
         color=0xE67E22,
     )
-    embed.set_footer(text="Visibile solo a te • Report automatico ogni Venerdì.")
+    embed.set_footer(text="Listino fisso • Report automatico ogni Venerdì.")
     await interaction.response.send_message(
         embed=embed,
         view=OfficinaView(),
-        ephemeral=True,
+        ephemeral=False,
     )
 
 
