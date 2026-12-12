@@ -1,44 +1,32 @@
+import asyncio
+import datetime
+import json
 import os
-from datetime import datetime, timezone
-from flask import Flask
-from threading import Thread
+import threading
+from typing import Optional
+
 import discord
-from discord.ext import commands, tasks
+from discord import app_commands
+from discord.ext import tasks
+from flask import Flask
 
-# --- CONFIGURAZIONE FLASK PER UPTIMEROBOT (24/7) ---
-app = Flask('')
-
-@app.route('/')
-def home():
-    return "Officina EnveArt Bot is running!"
-
-def run():
-    app.run(host='0.0.0.0', port=8080, threaded=True)
-
-def keep_alive():
-    t = Thread(target=run)
-    t.daemon = True
-    t.start()
-
-# --- CONFIGURAZIONE BOT DISCORD ---
-intents = discord.Intents.default()
-intents.message_content = True
-intents.members = True
-
-bot = commands.Bot(command_prefix='!', intents=intents)
-
-# --- ID SERVER E CANALI ---
+# ==========================================
+# CONFIGURAZIONE OFFICINA ENVEART
+# ==========================================
+TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = 1581108380741931079
 REPORT_CHANNEL_ID = 1581361555881332871
 
-# --- RUOLI E PERCENTUALI MECCANICI ---
-ROLES_CONFIG = {
-    1581108380813238331: {"name": "Dipendente", "percent": 0.10},
-    1581108380821618739: {"name": "Meccanico", "percent": 0.15},
-    1581108380842336459: {"name": "Vice Direttore", "percent": 0.20},
+INVOICE_AUTO_DELETE_SECONDS = 120  # 0 = disattivata
+INVOICE_EPHEMERAL = False          # True = anche la fattura è visibile solo a chi la crea
+DATA_FILE = "fatture_enveart.json"
+
+ROLE_COMMISSIONI = {
+    1581108380813238331: ("Dipendente", 0.10),
+    1581108380821618739: ("Meccanico", 0.15),
+    1581108380842336459: ("Vice Direttore", 0.20),
 }
 
-# --- LISTINO PREZZI OFFICINA ---
 OFFICINA_MENU = {
     "Kit Extra": {"type": "fixed", "value": 7500.0},
     "Kit Performance": {"type": "percent", "value": 0.30},
@@ -48,239 +36,240 @@ OFFICINA_MENU = {
     "Revisione": {"type": "fixed", "value": 62000.0},
 }
 
-# --- DATABASE IN-MEMORY ---
-DB = {
-    "weekly_revenue": 0.0,
-    "total_revenue": 0.0,
-    "member_sales": {},
-    "clients": {},
-    "last_report_date": "",
-}
+# ==========================================
+# KEEP-ALIVE SERVER (FLASK / RENDER)
+# ==========================================
+app = Flask(__name__)
 
-def parse_number(raw: str) -> float:
-    cleaned = raw.strip().lower().replace(" ", "").replace(",", ".")
-    if cleaned.endswith("k"):
-        return float(cleaned[:-1]) * 1000.0
-    if cleaned.endswith("m"):
-        return float(cleaned[:-1]) * 1_000_000.0
-    return float(cleaned)
 
-# --- FUNZIONE GENERAZIONE REPORT VENERDÌ ---
-def generate_friday_report(guild):
-    text = "### 📊 REPORT SETTIMANALE OFFICINA — ENVEART\n"
-    text += "> *Riepilogo incassi, lista clienti e spettanze staff.*\n\n"
+@app.route("/")
+@app.route("/health")
+def home():
+    return "Bot Officina EnveArt attivo!", 200
 
-    text += "**🧾 LISTA CLIENTI SERVITI (SETTIMANA):**\n```ansi\n"
-    if not DB["clients"]:
-        text += "Nessun cliente registrato questa settimana.\n"
-    else:
-        sorted_clients = sorted(DB["clients"].items(), key=lambda x: x[1], reverse=True)
-        for client_name, spent in sorted_clients:
-            text += f"• {client_name:<25} | Spesa Totale: ${spent:,.2f}\n"
-    text += "```\n"
 
-    text += "**🔧 RICAVATO E PERCENTUALI MECCANICI:**\n```ansi\n"
-    total_stipendi = 0.0
-    has_sales = False
+def run_flask():
+    port = int(os.getenv("PORT", "8080"))
+    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
-    members = guild.members if guild else []
-    for member in members:
-        if member.bot:
-            continue
 
-        best_role_name = "Nessun Ruolo"
-        best_percent = 0.0
+# ==========================================
+# PERSISTENZA DATI
+# ==========================================
+_data_lock = threading.Lock()
 
-        for role in member.roles:
-            if role.id in ROLES_CONFIG:
-                if ROLES_CONFIG[role.id]["percent"] > best_percent:
-                    best_percent = ROLES_CONFIG[role.id]["percent"]
-                    best_role_name = ROLES_CONFIG[role.id]["name"]
 
-        user_sales = DB["member_sales"].get(str(member.id), 0.0)
-        if user_sales > 0 or best_percent > 0:
-            has_sales = True
-            guadagno = user_sales * best_percent
-            total_stipendi += guadagno
-            text += f"- {member.display_name} [{best_role_name} - {int(best_percent*100)}%]\n"
-            text += f"  Ricavato: ${user_sales:,.2f} -> Spettanza:${guadagno:,.2f}\n"
+def load_invoices() -> list:
+    with _data_lock:
+        if not os.path.exists(DATA_FILE):
+            return []
+        try:
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+        except Exception as e:
+            print(f"Errore lettura {DATA_FILE}: {e}")
+            return []
 
-    if not has_sales:
-        text += "Nessuna attività registrata dallo staff.\n"
 
-    text += "```\n"
-    text += f"**💰 Fatturato Settimanale Officina:** `${DB['weekly_revenue']:,.2f}`\n"
-    text += f"**💸 Totale Stipendi da Pagare:** `${total_stipendi:,.2f}`"
-    return text
+def save_invoice(record: dict) -> None:
+    with _data_lock:
+        data = []
+        if os.path.exists(DATA_FILE):
+            try:
+                with open(DATA_FILE, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, list):
+                        data = loaded
+            except Exception:
+                data = []
+        data.append(record)
+        with open(DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
 
-# --- TASK AUTOMATICO OGNI VENERDÌ ---
-@tasks.loop(minutes=30)
-async def friday_report_task():
-    now = datetime.now(timezone.utc)
-    today_str = now.strftime("%Y-%m-%d")
 
-    if now.weekday() == 4 and now.hour >= 18 and DB["last_report_date"] != today_str:
-        guild = bot.get_guild(GUILD_ID)
-        if guild:
-            channel = guild.get_channel(REPORT_CHANNEL_ID)
-            if channel:
-                report = generate_friday_report(guild)
-                if len(report) > 2000:
-                    for i in range(0, len(report), 1950):
-                        await channel.send(report[i:i+1950])
-                else:
-                    await channel.send(report)
+def clear_invoices() -> None:
+    with _data_lock:
+        with open(DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump([], f, ensure_ascii=False, indent=2)
 
-                DB["last_report_date"] = today_str
-                DB["weekly_revenue"] = 0.0
-                DB["member_sales"] = {}
-                DB["clients"] = {}
 
-@friday_report_task.before_loop
-async def before_friday_task():
-    await bot.wait_until_ready()
+# ==========================================
+# HELPER RUOLI & COMMISSIONI
+# ==========================================
+def get_member_commission(member: discord.abc.User) -> tuple[str, float]:
+    if not isinstance(member, discord.Member):
+        return ("Dipendente", 0.10)
 
-# --- EVENTO ON_READY ---
-@bot.event
-async def on_ready():
-    print(f'Bot Officina connesso come: {bot.user}')
-    try:
-        guild = discord.Object(id=GUILD_ID)
-        bot.tree.copy_global_to(guild=guild)
-        synced = await bot.tree.sync(guild=guild)
-        print(f"Comandi sincronizzati: {len(synced)}")
-    except Exception as e:
-        print(f"Errore sincronizzazione: {e}")
+    best_role_name = "Dipendente"
+    best_rate = 0.0
+    for role in member.roles:
+        if role.id in ROLE_COMMISSIONI:
+            role_name, rate = ROLE_COMMISSIONI[role.id]
+            if rate > best_rate:
+                best_rate = rate
+                best_role_name = role_name
 
-    if not friday_report_task.is_running():
-        friday_report_task.start()
+    if best_rate == 0.0:
+        return ("Nessun ruolo commissione", 0.0)
+    return (best_role_name, best_rate)
 
-# --- FINESTRA POP-UP (MODAL) ---
+
+# ==========================================
+# COMPONENTI DISCORD UI
+# ==========================================
 class FatturaModal(discord.ui.Modal):
-    def __init__(self, item_name: str, config: dict, original_message: discord.Message):
+    def __init__(self, item_name: str, config: dict):
         super().__init__(title=f"Fattura: {item_name[:35]}")
         self.item_name = item_name
         self.config = config
-        self.original_message = original_message
 
-        if config["type"] == "percent":
-            self.valore_input = discord.ui.TextInput(
-                label="Importo base intervento (es. 100k o 50000)",
-                placeholder="Es: 100k",
-                required=True,
-                min_length=1,
-                max_length=15,
-            )
-            self.quantita_input = discord.ui.TextInput(
-                label="Quantità",
-                placeholder="Es: 1",
-                default="1",
-                required=True,
-                min_length=1,
-                max_length=4,
-            )
-        else:
-            self.quantita_input = discord.ui.TextInput(
-                label="Quantità (inserisci un numero)",
-                placeholder="Es: 2",
-                required=True,
-                min_length=1,
-                max_length=4,
-            )
-            self.valore_input = None
-
-        self.cliente_input = discord.ui.TextInput(
-            label="Nome Cliente (o Targa / Azienda)",
-            placeholder="Es: Mario Rossi",
+        self.quantita = discord.ui.TextInput(
+            label="Quantità",
+            placeholder="Es. 1, 2, 5...",
+            default="1",
             required=True,
-            min_length=2,
-            max_length=40,
+            max_length=10,
+        )
+        self.cliente = discord.ui.TextInput(
+            label="Nome Cliente",
+            placeholder="Es. Marco Rossi",
+            required=True,
+            max_length=80,
+        )
+        self.importo_base = discord.ui.TextInput(
+            label="Importo base (solo per % o override)",
+            placeholder="Es. 100000 (lascia vuoto per listino fisso)",
+            required=False,
+            max_length=15,
         )
 
-        self.add_item(self.quantita_input)
-        if self.valore_input is not None:
-            self.add_item(self.valore_input)
-        self.add_item(self.cliente_input)
+        self.add_item(self.quantita)
+        self.add_item(self.cliente)
+        if config["type"] == "percent":
+            self.importo_base.required = True
+        self.add_item(self.importo_base)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            qty = int(self.quantita_input.value.strip())
+            qty = int(self.quantita.value.strip().replace(",", "."))
             if qty <= 0:
                 raise ValueError
         except ValueError:
             await interaction.response.send_message(
-                "❌ Inserisci una quantità intera valida maggiore di 0.",
+                "❌ Inserisci una **quantità** valida maggiore di 0.",
                 ephemeral=True,
             )
             return
 
-        client_name = self.cliente_input.value.strip().title()
-        user_id = str(interaction.user.id)
+        cliente_nome = self.cliente.value.strip()
+        raw_base = self.importo_base.value.strip().replace(",", ".")
 
         if self.config["type"] == "percent":
             try:
-                base_amount = parse_number(self.valore_input.value)
+                base_amount = float(raw_base)
                 if base_amount <= 0:
                     raise ValueError
             except ValueError:
                 await interaction.response.send_message(
-                    "❌ Inserisci un importo base valido (es. `100k` o `50000`).",
+                    "❌ Per **Kit Performance** devi inserire un **importo base** valido maggiore di 0.",
                     ephemeral=True,
                 )
                 return
-
-            pct = self.config["value"]
-            total_price = base_amount * pct * qty
-            dettaglio = f"{qty} × ({int(pct*100)}% di ${base_amount:,.2f})"
+            unit_price = base_amount * self.config["value"]
+            total_amount = unit_price * qty
+            pricing_desc = f"{int(self.config['value'] * 100)}% di ${base_amount:,.2f}"
         else:
-            unit_price = self.config["value"]
-            total_price = unit_price * qty
-            dettaglio = f"{qty} × ${unit_price:,.2f}"
+            if raw_base:
+                try:
+                    unit_price = float(raw_base)
+                    if unit_price <= 0:
+                        raise ValueError
+                except ValueError:
+                    await interaction.response.send_message(
+                        "❌ L'importo base inserito non è valido.",
+                        ephemeral=True,
+                    )
+                    return
+                pricing_desc = f"Override ${unit_price:,.2f} cad."
+            else:
+                unit_price = float(self.config["value"])
+                pricing_desc = f"Listino ${unit_price:,.2f} cad."
+            total_amount = unit_price * qty
 
-        DB["total_revenue"] += total_price
-        DB["weekly_revenue"] += total_price
-        DB["member_sales"][user_id] = DB["member_sales"].get(user_id, 0.0) + total_price
-        DB["clients"][client_name] = DB["clients"].get(client_name, 0.0) + total_price
+        role_name, commission_rate = get_member_commission(interaction.user)
+        commission_amount = total_amount * commission_rate
+
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        record = {
+            "timestamp": now_iso,
+            "operator_id": interaction.user.id,
+            "operator_name": interaction.user.display_name,
+            "role_name": role_name,
+            "commission_rate": commission_rate,
+            "item": self.item_name,
+            "quantity": qty,
+            "client": cliente_nome,
+            "total": total_amount,
+            "commission": commission_amount,
+        }
+        save_invoice(record)
 
         embed = discord.Embed(
-            title="🔧 FATTURA OFFICINA REGISTRATA",
-            description=f"> Registrata da {interaction.user.mention}",
-            color=0xE67E22,
+            title="🧾 Fattura Registrata — Officina EnveArt",
+            color=0x2ECC71,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
         )
-        embed.add_field(name="Cliente", value=f"`{client_name}`", inline=True)
-        embed.add_field(name="Articolo", value=f"`{self.item_name}`", inline=True)
-        embed.add_field(name="Dettaglio Calcolo", value=f"`{dettaglio}`", inline=True)
-        embed.add_field(name="TOTALE DA PAGARE", value=f"**`${total_price:,.2f}`**", inline=False)
-        embed.set_footer(text="Officina EnveArt • Sistema Gestionale")
+        embed.add_field(name="Cliente", value=cliente_nome, inline=True)
+        embed.add_field(name="Intervento / Ricambio", value=self.item_name, inline=True)
+        embed.add_field(name="Quantità", value=str(qty), inline=True)
+        embed.add_field(name="Calcolo", value=pricing_desc, inline=True)
+        embed.add_field(name="Totale Fattura", value=f"**${total_amount:,.2f}**", inline=True)
+        embed.add_field(
+            name="Operatore",
+            value=f"{interaction.user.mention} ({role_name} - {int(commission_rate*100)}%)",
+            inline=False,
+        )
+        embed.add_field(
+            name="Commissione Maturata",
+            value=f"**${commission_amount:,.2f}**",
+            inline=True,
+        )
+        if INVOICE_AUTO_DELETE_SECONDS > 0 and not INVOICE_EPHEMERAL:
+            embed.set_footer(
+                text=f"Auto-eliminazione tra {INVOICE_AUTO_DELETE_SECONDS}s"
+            )
 
-        await interaction.response.send_message(embed=embed, ephemeral=False)
+        delete_after: Optional[float] = (
+            float(INVOICE_AUTO_DELETE_SECONDS)
+            if (INVOICE_AUTO_DELETE_SECONDS > 0 and not INVOICE_EPHEMERAL)
+            else None
+        )
+        await interaction.response.send_message(
+            embed=embed,
+            ephemeral=INVOICE_EPHEMERAL,
+            delete_after=delete_after,
+        )
 
-        try:
-            await self.original_message.edit(view=OfficinaView())
-        except Exception:
-            pass
 
-# --- MENU A TENDINA LISTINO ---
 class OfficinaSelect(discord.ui.Select):
     def __init__(self):
         options = []
-        for item_name, cfg in OFFICINA_MENU.items():
-            desc = (
-                f"Percentuale: {int(cfg['value']*100)}%"
-                if cfg["type"] == "percent"
-                else f"Prezzo unitario: ${cfg['value']:,.2f}"
-            )
+        for item, cfg in OFFICINA_MENU.items():
+            if cfg["type"] == "percent":
+                desc = f"Percentuale: {int(cfg['value'] * 100)}% sull'importo base"
+            else:
+                desc = f"Prezzo fisso: ${cfg['value']:,.2f}"
             options.append(
                 discord.SelectOption(
-                    label=item_name,
-                    description=desc,
-                    value=item_name,
-                    emoji="🛠️",
+                    label=item,
+                    description=desc[:100],
+                    value=item,
                 )
             )
 
         super().__init__(
-            placeholder="Scegli un articolo o intervento dal listino...",
+            placeholder="Seleziona una voce del listino...",
             min_values=1,
             max_values=1,
             options=options,
@@ -290,23 +279,103 @@ class OfficinaSelect(discord.ui.Select):
         selected_item = self.values[0]
         cfg = OFFICINA_MENU[selected_item]
         await interaction.response.send_modal(
-            FatturaModal(item_name=selected_item, config=cfg, original_message=interaction.message)
+            FatturaModal(item_name=selected_item, config=cfg)
         )
+
 
 class OfficinaView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
         self.add_item(OfficinaSelect())
 
-# --- COMANDO /LISTINO ---
-@bot.tree.command(name="listino", description="Apre il pannello listino dell'officina con calcolo quantità")
-async def listino(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=False)
 
-    desc_listino = "Seleziona una voce dal menu qui sotto per inserire **Quantità** e **Nome Cliente**.\n\n**Listino Ufficiale:**\n"
+# ==========================================
+# BOT CLIENT
+# ==========================================
+intents = discord.Intents.default()
+intents.members = True
+intents.message_content = True
+
+
+class OfficinaBot(discord.Client):
+    def __init__(self):
+        super().__init__(intents=intents)
+        self.tree = app_commands.CommandTree(self)
+
+    async def setup_hook(self):
+        guild = discord.Object(id=GUILD_ID)
+        self.tree.copy_global_to(guild=guild)
+        synced = await self.tree.sync(guild=guild)
+        print(f"Comandi sincronizzati sul server {GUILD_ID}: {len(synced)}")
+
+
+bot = OfficinaBot()
+
+
+def build_weekly_report_embed(invoices: list) -> discord.Embed:
+    total_revenue = sum(r.get("total", 0.0) for r in invoices)
+    total_commissions = sum(r.get("commission", 0.0) for r in invoices)
+    total_count = len(invoices)
+
+    by_operator = {}
+    for r in invoices:
+        op_id = r.get("operator_id")
+        if op_id not in by_operator:
+            by_operator[op_id] = {
+                "name": r.get("operator_name", "Sconosciuto"),
+                "role": r.get("role_name", "Dipendente"),
+                "count": 0,
+                "revenue": 0.0,
+                "commission": 0.0,
+            }
+        by_operator[op_id]["count"] += 1
+        by_operator[op_id]["revenue"] += r.get("total", 0.0)
+        by_operator[op_id]["commission"] += r.get("commission", 0.0)
+
+    embed = discord.Embed(
+        title="📊 REPORT SETTIMANALE — OFFICINA ENVEART",
+        color=0x3498DB,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    embed.add_field(name="Fatture Emesse", value=str(total_count), inline=True)
+    embed.add_field(name="Fatturato Totale", value=f"**${total_revenue:,.2f}**", inline=True)
+    embed.add_field(name="Stipendi / Commissioni", value=f"**${total_commissions:,.2f}**", inline=True)
+
+    if by_operator:
+        lines = []
+        for data in sorted(by_operator.values(), key=lambda x: x["revenue"], reverse=True):
+            lines.append(
+                f"• **{data['name']}** ({data['role']}): "
+                f"{data['count']} fatture | Incasso `${data['revenue']:,.2f}` | "
+                f"Stipendio **`${data['commission']:,.2f}`**"
+            )
+        embed.add_field(
+            name="Dettaglio Dipendenti",
+            value="\n".join(lines)[:1024],
+            inline=False,
+        )
+    else:
+        embed.add_field(
+            name="Dettaglio Dipendenti",
+            value="Nessuna fattura registrata nel periodo.",
+            inline=False,
+        )
+
+    return embed
+
+
+@bot.tree.command(
+    name="listino",
+    description="Apre il pannello listino dell'officina con calcolo quantità",
+)
+async def listino(interaction: discord.Interaction):
+    desc_listino = (
+        "Seleziona una voce dal menu qui sotto per inserire **Quantità** e **Nome Cliente**.\n\n"
+        "**Listino Ufficiale:**\n"
+    )
     for item, cfg in OFFICINA_MENU.items():
         if cfg["type"] == "percent":
-            desc_listino += f"• **{item}:** `{int(cfg['value']*100)}%`\n"
+            desc_listino += f"• **{item}:** `{int(cfg['value'] * 100)}%`\n"
         else:
             desc_listino += f"• **{item}:** `${cfg['value']:,.2f}`\n"
 
@@ -315,24 +384,66 @@ async def listino(interaction: discord.Interaction):
         description=desc_listino,
         color=0xE67E22,
     )
-    embed.set_footer(text="Report automatico con clienti e percentuali ogni Venerdì.")
-    await interaction.followup.send(embed=embed, view=OfficinaView())
+    embed.set_footer(text="Visibile solo a te • Report automatico ogni Venerdì.")
+    await interaction.response.send_message(
+        embed=embed,
+        view=OfficinaView(),
+        ephemeral=True,
+    )
 
-# --- COMANDO /REPORT_SETTIMANALE ---
-@bot.tree.command(name="report_settimanale", description="Visualizza subito la lista clienti e i ricavati della settimana")
-async def report_settimanale(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=False)
-    report = generate_friday_report(interaction.guild)
-    if len(report) > 2000:
-        for i in range(0, len(report), 1950):
-            await interaction.followup.send(report[i:i+1950])
-    else:
-        await interaction.followup.send(report)
 
-# --- AVVIO BOT ---
-TOKEN = os.getenv("DISCORD_TOKEN")
-if TOKEN:
-    keep_alive()
+@bot.tree.command(
+    name="report_settimanale",
+    description="Genera subito il report settimanale fatture e stipendi",
+)
+@app_commands.describe(reset="Svuota lo storico dopo aver generato il report")
+async def report_settimanale(interaction: discord.Interaction, reset: bool = False):
+    invoices = load_invoices()
+    embed = build_weekly_report_embed(invoices)
+    if reset:
+        clear_invoices()
+        embed.set_footer(text="Storico azzerato dopo il report.")
+
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@tasks.loop(time=datetime.time(hour=20, minute=0, tzinfo=datetime.timezone.utc))
+async def weekly_report_task():
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if now.weekday() != 4:  # 4 = Venerdì
+        return
+
+    channel = bot.get_channel(REPORT_CHANNEL_ID)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(REPORT_CHANNEL_ID)
+        except Exception as e:
+            print(f"Impossibile trovare il canale report {REPORT_CHANNEL_ID}: {e}")
+            return
+
+    invoices = load_invoices()
+    embed = build_weekly_report_embed(invoices)
+    await channel.send(embed=embed)
+    clear_invoices()
+
+
+@weekly_report_task.before_loop
+async def before_weekly_report():
+    await bot.wait_until_ready()
+
+
+@bot.event
+async def on_ready():
+    print(f"Bot Officina connesso come: {bot.user} (ID: {bot.user.id})")
+    if not weekly_report_task.is_running():
+        weekly_report_task.start()
+
+
+if __name__ == "__main__":
+    if not TOKEN:
+        raise RuntimeError("Variabile d'ambiente DISCORD_TOKEN mancante.")
+
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
+
     bot.run(TOKEN, reconnect=True)
-else:
-    print("ERRORE CRITICO: Variabile DISCORD_TOKEN mancante!")
