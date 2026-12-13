@@ -29,6 +29,8 @@ OFFICINA_MENU = {
     "Kit Extra": {"type": "fixed", "value": 7500.0},
     "Kit Performance": {"type": "percent", "value": 0.30},
     "Kit Sospensioni": {"type": "fixed", "value": 7500.0},
+    "Kit Riparazione": {"type": "fixed", "value": 3500.0},
+    "Pulizia": {"type": "fixed", "value": 500.0},
     "Estetica Generale": {"type": "fixed", "value": 5000.0},
     "Swap": {"type": "fixed", "value": 700000.0},
     "Revisione": {"type": "fixed", "value": 62000.0},
