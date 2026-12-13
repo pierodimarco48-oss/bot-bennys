@@ -16,7 +16,7 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = 1581108380741931079
 REPORT_CHANNEL_ID = 1581361555881332871
 
-INVOICE_AUTO_DELETE_SECONDS = 120  # 0 = disattivata
+INVOICE_AUTO_DELETE_SECONDS = 15  # secondi prima di eliminare la fattura (0 = disattivata)
 DATA_FILE = "fatture_enveart.json"
 
 ROLE_COMMISSIONI = {
@@ -29,7 +29,7 @@ OFFICINA_MENU = {
     "Kit Extra": {"type": "fixed", "value": 7500.0},
     "Kit Performance": {"type": "percent", "value": 0.30},
     "Kit Sospensioni": {"type": "fixed", "value": 7500.0},
-    "Kit Riparazione": {"type": "fixed", "value": 3500.0},
+    "Kit Riparazione": {"type": "fixed", "value": 3000.0},
     "Pulizia": {"type": "fixed", "value": 500.0},
     "Estetica Generale": {"type": "fixed", "value": 5000.0},
     "Swap": {"type": "fixed", "value": 700000.0},
@@ -123,6 +123,7 @@ class FatturaModal(discord.ui.Modal):
         super().__init__(title=f"Fattura: {item_name[:35]}")
         self.item_name = item_name
         self.config = config
+        self.is_percent = config["type"] == "percent"
 
         self.quantita = discord.ui.TextInput(
             label="Quantità",
@@ -131,24 +132,17 @@ class FatturaModal(discord.ui.Modal):
             required=True,
             max_length=10,
         )
-        self.cliente = discord.ui.TextInput(
-            label="Nome Cliente",
-            placeholder="Es. Marco Rossi",
-            required=True,
-            max_length=80,
-        )
-        self.importo_base = discord.ui.TextInput(
-            label="Importo base (solo per % o override)",
-            placeholder="Es. 100000 (lascia vuoto per listino fisso)",
-            required=False,
-            max_length=15,
-        )
-
         self.add_item(self.quantita)
-        self.add_item(self.cliente)
-        if config["type"] == "percent":
-            self.importo_base.required = True
-        self.add_item(self.importo_base)
+
+        self.importo_base: Optional[discord.ui.TextInput] = None
+        if self.is_percent:
+            self.importo_base = discord.ui.TextInput(
+                label="Importo base (calcolo 30%)",
+                placeholder="Es. 100000",
+                required=True,
+                max_length=15,
+            )
+            self.add_item(self.importo_base)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
@@ -162,10 +156,8 @@ class FatturaModal(discord.ui.Modal):
             )
             return
 
-        cliente_nome = self.cliente.value.strip()
-        raw_base = self.importo_base.value.strip().replace(",", ".")
-
-        if self.config["type"] == "percent":
+        if self.is_percent and self.importo_base is not None:
+            raw_base = self.importo_base.value.strip().replace(",", ".")
             try:
                 base_amount = float(raw_base)
                 if base_amount <= 0:
@@ -180,22 +172,9 @@ class FatturaModal(discord.ui.Modal):
             total_amount = unit_price * qty
             pricing_desc = f"{int(self.config['value'] * 100)}% di ${base_amount:,.2f}"
         else:
-            if raw_base:
-                try:
-                    unit_price = float(raw_base)
-                    if unit_price <= 0:
-                        raise ValueError
-                except ValueError:
-                    await interaction.response.send_message(
-                        "❌ L'importo base inserito non è valido.",
-                        ephemeral=True,
-                    )
-                    return
-                pricing_desc = f"Override ${unit_price:,.2f} cad."
-            else:
-                unit_price = float(self.config["value"])
-                pricing_desc = f"Listino ${unit_price:,.2f} cad."
+            unit_price = float(self.config["value"])
             total_amount = unit_price * qty
+            pricing_desc = f"Automatico (${unit_price:,.2f} cad.)"
 
         role_name, commission_rate = get_member_commission(interaction.user)
         commission_amount = total_amount * commission_rate
@@ -209,7 +188,7 @@ class FatturaModal(discord.ui.Modal):
             "commission_rate": commission_rate,
             "item": self.item_name,
             "quantity": qty,
-            "client": cliente_nome,
+            "client": "Non specificato",
             "total": total_amount,
             "commission": commission_amount,
         }
@@ -220,11 +199,11 @@ class FatturaModal(discord.ui.Modal):
             color=0x2ECC71,
             timestamp=datetime.datetime.now(datetime.timezone.utc),
         )
-        embed.add_field(name="Cliente", value=cliente_nome, inline=True)
         embed.add_field(name="Intervento / Ricambio", value=self.item_name, inline=True)
         embed.add_field(name="Quantità", value=str(qty), inline=True)
-        embed.add_field(name="Calcolo", value=pricing_desc, inline=True)
         embed.add_field(name="Totale Fattura", value=f"**${total_amount:,.2f}**", inline=True)
+        if self.is_percent:
+            embed.add_field(name="Calcolo", value=pricing_desc, inline=True)
         embed.add_field(
             name="Operatore",
             value=f"{interaction.user.mention} ({role_name} - {int(commission_rate*100)}%)",
@@ -369,7 +348,7 @@ def build_weekly_report_embed(invoices: list) -> discord.Embed:
 )
 async def listino(interaction: discord.Interaction):
     desc_listino = (
-        "Seleziona una voce dal menu qui sotto per inserire **Quantità** e **Nome Cliente**.\n\n"
+        "Seleziona una voce dal menu qui sotto per inserire la **Quantità**.\n\n"
         "**Listino Ufficiale:**\n"
     )
     for item, cfg in OFFICINA_MENU.items():
